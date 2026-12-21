@@ -1,0 +1,304 @@
+@import "tailwindcss";
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0e0f12;
+  --bg-sidebar: #14151a;
+  --bg-surface: #1a1c23;
+  --bg-surface-hover: #232630;
+  --bg-user-turn: #1f1c17;
+  --bg-code: #0b0c0f;
+  --bg-inline-code: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(245, 236, 220, 0.09);
+  --border-strong: rgba(245, 236, 220, 0.18);
+  --text-primary: #f2ede4;
+  --text-secondary: #a8a298;
+  --text-em: #cfc6b8;
+  --text-strong: #faf6ee;
+  --accent: #d99b4e;
+  --accent-hover: #e5ad66;
+  --accent-ink: #14110c;
+  --danger: #e06c75;
+  --success: #62b386;
+  --scrollbar-thumb: #59554d;
+  --scrollbar-track: #14151a;
+  --backdrop-scrim: rgba(6, 7, 10, 0.74);
+
+  --rp-font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+  --rp-font-size: 15px;
+  --rp-line-height: 1.75;
+  --rp-paragraph-gap: 0.9em;
+  --rp-content-max-width: 820px;
+
+  accent-color: var(--accent);
+}
+
+:root[data-theme="warm-ink"] {
+  color-scheme: dark;
+  --bg-canvas: #151310;
+  --bg-sidebar: #1d1a16;
+  --bg-surface: #25211c;
+  --bg-surface-hover: #2f2923;
+  --bg-user-turn: #272118;
+  --bg-code: #100e0b;
+  --bg-inline-code: rgba(245, 232, 210, 0.08);
+  --border-subtle: #302a23;
+  --border-strong: #463d33;
+  --text-primary: #ebe4d8;
+  --text-secondary: #b0a493;
+  --text-em: #d7ccb9;
+  --text-strong: #f7f1e6;
+  --accent: #d8a15c;
+  --accent-hover: #e5b372;
+  --accent-ink: #17130d;
+  --danger: #df7478;
+  --success: #70b889;
+  --scrollbar-thumb: #685d50;
+  --scrollbar-track: #1d1a16;
+  --backdrop-scrim: rgba(14, 11, 8, 0.76);
+}
+
+:root[data-theme="midnight-oled"] {
+  color-scheme: dark;
+  --bg-canvas: #07080a;
+  --bg-sidebar: #0d0f13;
+  --bg-surface: #12151b;
+  --bg-surface-hover: #1b1f28;
+  --bg-user-turn: #13161d;
+  --bg-code: #040507;
+  --bg-inline-code: rgba(227, 230, 238, 0.08);
+  --border-subtle: #222630;
+  --border-strong: #323846;
+  --text-primary: #e3e6ee;
+  --text-secondary: #98a0b2;
+  --text-em: #c7cddc;
+  --text-strong: #f3f5fa;
+  --accent: #d9a054;
+  --accent-hover: #e6b26b;
+  --accent-ink: #0a0b0e;
+  --danger: #e26d77;
+  --success: #5fb886;
+  --scrollbar-thumb: #4f5666;
+  --scrollbar-track: #0d0f13;
+  --backdrop-scrim: rgba(0, 0, 0, 0.82);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+
+.font-serif-tavern {
+  font-family: "Noto Serif TC", "Source Han Serif TC", "Songti TC", "PMingLiU", "PingFang TC", Georgia, serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 現代標準捲軸設定（保留至少 3:1 對比度） */
+.tavern-scroll {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  .tavern-scroll {
+    scrollbar-width: auto;
+  }
+  .tavern-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .tavern-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  .tavern-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* 隱藏橫向快捷列捲軸但保留平滑觸控滑動 */
+.tavern-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.tavern-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 原生 <dialog> Modal 樣式與防背景穿透捲動 */
+dialog.tavern-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 0.75rem;
+  background-color: var(--bg-sidebar);
+  color: var(--text-primary);
+  max-width: min(94vw, 760px);
+  max-height: 90dvh;
+  width: 100%;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+dialog.tavern-dialog[open] {
+  display: flex;
+}
+
+dialog.tavern-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.tavern-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--backdrop-scrim);
+  backdrop-filter: blur(4px);
+}
+
+/* 角色扮演 Markdown 閱讀排版（純安全結構，不允許未淨化 HTML） */
+.tavern-prose {
+  font-family: var(--rp-font-family);
+  font-size: var(--rp-font-size, 15px);
+  line-height: var(--rp-line-height, 1.75);
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.tavern-prose p {
+  margin: 0;
+}
+
+.tavern-prose p + p,
+.tavern-prose p + ul,
+.tavern-prose p + ol,
+.tavern-prose p + blockquote,
+.tavern-prose p + pre,
+.tavern-prose ul + p,
+.tavern-prose ol + p,
+.tavern-prose blockquote + p,
+.tavern-prose pre + p {
+  margin-top: var(--rp-paragraph-gap, 0.9em);
+}
+
+.tavern-prose em {
+  color: var(--text-em);
+  font-style: italic;
+}
+
+.tavern-prose strong {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.tavern-prose blockquote {
+  margin: 0.75em 0;
+  padding: 0.25rem 0 0.25rem 0.9rem;
+  border-left: 2px solid var(--accent);
+  color: var(--text-secondary);
+}
+
+.tavern-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  line-height: 1.5;
+  background: var(--bg-inline-code);
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.25rem;
+}
+
+.tavern-prose pre {
+  margin: 0.75em 0;
+  padding: 0.85rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  line-height: 1.55;
+}
+
+.tavern-prose pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.tavern-prose ul,
+.tavern-prose ol {
+  margin: 0.5em 0 0.85em 1.25rem;
+}
+
+.tavern-prose li {
+  margin-bottom: 0.3em;
+}
+
+/* 針對不支援 accent-color 的舊版瀏覽器提供滑桿漸進降級樣式 */
+@supports not (accent-color: auto) {
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+  }
+
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--border-strong);
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 16px;
+    width: 16px;
+    margin-top: -5px;
+    border-radius: 9999px;
+    background: var(--accent);
+  }
+}
+
+/* 對話語意著色：() / （） 非說話狀態與 "" / “” 話中強調點 */
+.rp-action {
+  color: var(--rp-action-color, #93a4c8);
+  font-style: italic;
+}
+
+.rp-emphasis {
+  color: var(--rp-emphasis-color, #fbbf24);
+  font-weight: 500;
+}
+
+/* 明確屬性過渡與動態降級支援 */
+.tavern-transition {
+  transition-property: background-color, border-color, color, opacity, transform;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tavern-transition,
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

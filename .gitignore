@@ -1,0 +1,23 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-bin/
+server/*.generated.ts
+
+# Environment & local overrides
+.env
+.env.*
+*.local
+.DS_Store
+
+# Android local config, Gradle caches & signing keys
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.keystore
+*.jks
+
+# User backups & diagnostic exports
+LiteTavern-backup-*.json
+LiteTavern-diag-*.md
