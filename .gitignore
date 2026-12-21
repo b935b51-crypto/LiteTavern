@@ -21,3 +21,6 @@ android/app/build/
 # User backups & diagnostic exports
 LiteTavern-backup-*.json
 LiteTavern-diag-*.md
+
+# Promo video workspace (isolated dependencies & renders)
+promo-video/
