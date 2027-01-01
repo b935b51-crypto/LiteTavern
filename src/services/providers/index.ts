@@ -48,6 +48,8 @@ export {
   getDefaultVertexModelOptions,
   isGemini25Model,
   isGemini3Or4Model,
+  isGeminiThinkingLevelModel,
+  isLegacyNonThinkingGoogleModel,
   isMinimalThinkingUnsupportedModel,
   parseGeminiModelsPage,
   streamGoogleGenerate,

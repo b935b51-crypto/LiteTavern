@@ -202,7 +202,13 @@ export async function streamOpenAICompatibleChat({
   return fullText;
 }
 
-export async function requestOpenAICompatibleText({
+export interface NonStreamTextResult {
+  text: string;
+  finishReason?: string;
+  truncated: boolean;
+}
+
+export async function requestOpenAICompatibleTextWithMeta({
   baseUrl,
   apiKey,
   body,
@@ -214,7 +220,7 @@ export async function requestOpenAICompatibleText({
   body: Record<string, unknown>;
   signal?: AbortSignal;
   emptyErrorMessage?: string;
-}): Promise<string> {
+}): Promise<NonStreamTextResult> {
   const normalized = normalizeOpenAICompatibleBaseUrl(baseUrl);
   const res = await transportFetch({
     url: `${normalized}/chat/completions`,
@@ -226,17 +232,40 @@ export async function requestOpenAICompatibleText({
   });
 
   const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
+    choices?: Array<{
+      message?: { content?: string | null };
+      finish_reason?: string | null;
+    }>;
     error?: { message?: string };
   };
   if (data.error?.message) {
     throw new Error(data.error.message);
   }
-  const text = data.choices?.[0]?.message?.content ?? '';
+  const choice = data.choices?.[0];
+  const text = choice?.message?.content ?? '';
+  const finishReason = choice?.finish_reason?.trim() || undefined;
+  const truncated = finishReason === 'length';
   if (!text.trim()) {
+    if (truncated) {
+      return { text: '', finishReason, truncated: true };
+    }
     throw new Error(emptyErrorMessage);
   }
-  return text;
+  return { text, finishReason, truncated };
+}
+
+export async function requestOpenAICompatibleText(params: {
+  baseUrl: string;
+  apiKey?: string;
+  body: Record<string, unknown>;
+  signal?: AbortSignal;
+  emptyErrorMessage?: string;
+}): Promise<string> {
+  const res = await requestOpenAICompatibleTextWithMeta(params);
+  if (!res.text.trim()) {
+    throw new Error(params.emptyErrorMessage ?? '模型回傳空白內容');
+  }
+  return res.text;
 }
 
 export async function fetchOpenAICompatibleModels({

@@ -10,6 +10,7 @@ import {
   createEmptyMemoryState,
   DEFAULT_MEMORY_ARCHIVE_GUARDRAIL,
   extractAndParseMemoryJson,
+  extractAndParseMemoryUpdate,
   formatDynamicMemoryBlock,
   mergeWithLockedEntries,
   resolveActiveMemorySnapshot,
@@ -19,7 +20,12 @@ import {
   buildLowCostGoogleThinkingConfig,
   buildMemoryGoogleRequestBody,
   DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT,
+  MEMORY_MAX_TOKENS_TRUNCATED_ERROR,
+  MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS,
+  MEMORY_UPDATER_LOCAL_MAX_OUTPUT_TOKENS,
   MEMORY_UPDATER_MAX_OUTPUT_TOKENS,
+  MemoryUpdateError,
+  runBackgroundMemoryUpdate,
 } from '../src/services/memoryUpdater';
 import { buildPrompt } from '../src/services/promptBuilder';
 import { getDefaultVertexModelOptions } from '../src/services/providers';
@@ -884,5 +890,382 @@ describe('記憶系統進階升級（A + B）：關鍵事實卡規則、三源�
     expect(abortRes.aborted).toBe(true);
     expect(downstreamSignal?.aborted).toBe(true);
     expect(elapsed).toBeLessThan(1000);
+  });
+});
+
+describe('記憶系統擴展性升級：archiveUpserts 增量更新、新代號低思考與 MAX_TOKENS 防截斷', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function make17ArchiveState(): DynamicMemoryState {
+    const archive = Array.from({ length: 17 }, (_, idx) => {
+      const num = idx + 1;
+      return {
+        id: `fact-${num}`,
+        title: `既定事實 ${num}`,
+        keywords: [`關鍵字${num}`, `同義詞${num}`],
+        summary: `第 ${num} 條長期既定事實摘要。`,
+        createdAtOrder: num * 10,
+        pinned: num === 2 ? true : undefined,
+        locked: num === 3 || num === 5 ? true : undefined,
+      };
+    });
+    return {
+      ...makeState('琥珀酒館'),
+      archive,
+    };
+  }
+
+  it('預設提示詞切換為 6 鍵增量結構（archiveUpserts / archiveDeletes），並嚴禁重抄未變動舊卡', () => {
+    expect(DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT).toContain('"archiveUpserts"');
+    expect(DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT).toContain('"archiveDeletes"');
+    expect(DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT).toContain('嚴禁重抄未變動的既有 archive 卡片');
+    expect(MEMORY_UPDATER_MAX_OUTPUT_TOKENS).toBe(32768);
+    expect(MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS).toBe(16384);
+    expect(MEMORY_UPDATER_LOCAL_MAX_OUTPUT_TOKENS).toBe(8192);
+  });
+
+  it('增量合併：17 張既有 archive 卡片套用 1 新卡、1 修改卡與 1 刪除卡，並嚴格保護 locked: true 不被改寫或刪除', () => {
+    const prevState = make17ArchiveState();
+
+    const rawIncremental = JSON.stringify({
+      currentScene: { time: '深夜', location: '吧檯', situation: '更新後情境' },
+      characters: prevState.characters,
+      activeArcs: prevState.activeArcs,
+      resolvedMilestones: prevState.resolvedMilestones,
+      archiveUpserts: [
+        {
+          id: 'fact-2',
+          title: '既定事實 2（已更新）',
+          keywords: ['關鍵字2', '新同義詞'],
+          summary: '已依最新劇情更新的摘要。',
+        },
+        {
+          id: 'fact-3',
+          title: 'AI 試圖竄改鎖定卡',
+          keywords: ['竄改'],
+          summary: '這段不應覆寫 locked 卡片。',
+        },
+        {
+          id: 'fact-18',
+          title: '新增的報備事實卡',
+          keywords: ['家人', '報備', '同事', '企劃', '留宿'],
+          summary: '向家人報備在同事家趕企劃，實際暫住酒館。',
+        },
+      ],
+      archiveDeletes: ['fact-4', 'fact-5'],
+    });
+
+    const parsed = extractAndParseMemoryUpdate(rawIncremental, { defaultCreatedAtOrder: 420 });
+    expect(parsed.archiveMode).toBe('incremental');
+
+    const merged = mergeWithLockedEntries(prevState, parsed, { defaultCreatedAtOrder: 420 });
+
+    // 原 17 張 - 刪除 1 張未鎖定(fact-4) + 新增 1 張(fact-18) = 仍為 17 張；locked 的 fact-5 不可被刪
+    expect(merged.archive).toHaveLength(17);
+    expect(merged.archive.some((e) => e.id === 'fact-4')).toBe(false);
+    expect(merged.archive.some((e) => e.id === 'fact-1')).toBe(true);
+    expect(merged.archive.some((e) => e.id === 'fact-17')).toBe(true);
+
+    // fact-2（未鎖定且原為 pinned）正確覆寫內容並保留 pinned 與原本 createdAtOrder
+    const updatedCard = merged.archive.find((e) => e.id === 'fact-2');
+    expect(updatedCard?.title).toBe('既定事實 2（已更新）');
+    expect(updatedCard?.summary).toBe('已依最新劇情更新的摘要。');
+    expect(updatedCard?.pinned).toBe(true);
+    expect(updatedCard?.createdAtOrder).toBe(20);
+
+    // fact-3（locked: true）完全保持原樣不被修改
+    const lockedModifiedAttempt = merged.archive.find((e) => e.id === 'fact-3');
+    expect(lockedModifiedAttempt?.title).toBe('既定事實 3');
+    expect(lockedModifiedAttempt?.summary).toBe('第 3 條長期既定事實摘要。');
+    expect(lockedModifiedAttempt?.locked).toBe(true);
+
+    // fact-5（locked: true）即使出現在 archiveDeletes 也嚴格保留
+    const lockedDeleteAttempt = merged.archive.find((e) => e.id === 'fact-5');
+    expect(lockedDeleteAttempt?.title).toBe('既定事實 5');
+    expect(lockedDeleteAttempt?.locked).toBe(true);
+
+    // fact-18（新卡，未提供 createdAtOrder）自動補入目前錨點順序 420
+    const insertedCard = merged.archive.find((e) => e.id === 'fact-18');
+    expect(insertedCard?.title).toBe('新增的報備事實卡');
+    expect(insertedCard?.createdAtOrder).toBe(420);
+
+    // 若模型同時不小心回傳不完整的 archive 與 archiveUpserts，仍以增量模式為準不清空 17 張舊卡
+    const mixedRaw = JSON.stringify({
+      currentScene: prevState.currentScene,
+      characters: prevState.characters,
+      activeArcs: prevState.activeArcs,
+      resolvedMilestones: prevState.resolvedMilestones,
+      archive: [{ id: 'only-one', title: '殘缺全量', keywords: ['誤輸出'], summary: '應忽略' }],
+      archiveUpserts: [],
+      archiveDeletes: [],
+    });
+    const mergedMixed = extractAndParseMemoryJson(mixedRaw, {
+      previousState: prevState,
+      defaultCreatedAtOrder: 420,
+    });
+    expect(mergedMixed.archive).toHaveLength(17);
+    expect(mergedMixed.archive.some((e) => e.id === 'only-one')).toBe(false);
+    expect(mergedMixed.archive.some((e) => e.id === 'fact-17')).toBe(true);
+  });
+
+  it('舊版全量模式向下相容：僅回傳 archive: [...] 時維持原本全量覆蓋與鎖定保護', () => {
+    const prevState = make17ArchiveState();
+    const legacyRaw = JSON.stringify({
+      currentScene: { time: '清晨', location: '街口', situation: '散步' },
+      characters: prevState.characters,
+      activeArcs: [],
+      resolvedMilestones: [],
+      archive: [
+        {
+          id: 'fact-2',
+          title: '舊提示詞全量保留卡',
+          keywords: ['關鍵字2'],
+          summary: '舊版全量輸出摘要。',
+          createdAtOrder: 20,
+        },
+      ],
+    });
+
+    const parsed = extractAndParseMemoryUpdate(legacyRaw);
+    expect(parsed.archiveMode).toBe('full');
+    const merged = mergeWithLockedEntries(prevState, parsed);
+
+    // 只留下全量回傳的 fact-2 + 2 張原本 locked: true 的 fact-3 與 fact-5
+    expect(merged.archive.map((e) => e.id)).toEqual(['fact-2', 'fact-3', 'fact-5']);
+    expect(merged.archive.find((e) => e.id === 'fact-2')?.pinned).toBe(true);
+    expect(merged.archive.find((e) => e.id === 'fact-3')?.locked).toBe(true);
+    expect(merged.archive.find((e) => e.id === 'fact-5')?.locked).toBe(true);
+  });
+
+  it('新代號模型低思考適配（gemini-helium / hydrogen / neon / 5-pro 等）與 32768 上限', () => {
+    const modernModels = [
+      'gemini-helium',
+      'gemini-helium-preview',
+      'gemini-hydrogen',
+      'gemini-lithium',
+      'gemini-carbon',
+      'gemini-neon',
+      'gemini-argon',
+      'gemini-5-pro',
+    ];
+    for (const model of modernModels) {
+      expect(buildLowCostGoogleThinkingConfig(model)).toEqual({
+        thinkingLevel: 'low',
+        includeThoughts: false,
+      });
+      const body = buildMemoryGoogleRequestBody(model, 'payload') as {
+        generationConfig: {
+          maxOutputTokens: number;
+          thinkingConfig?: Record<string, unknown>;
+        };
+      };
+      expect(body.generationConfig.maxOutputTokens).toBeGreaterThanOrEqual(32768);
+      expect(body.generationConfig.thinkingConfig).toEqual({
+        thinkingLevel: 'low',
+        includeThoughts: false,
+      });
+    }
+
+    expect(buildLowCostGoogleThinkingConfig('gemini-1.5-pro')).toBeUndefined();
+    expect(buildLowCostGoogleThinkingConfig('gemini-2.0-flash')).toBeUndefined();
+    expect(buildLowCostGoogleThinkingConfig('gemini-2.5-flash')).toEqual({
+      thinkingBudget: 0,
+      includeThoughts: false,
+    });
+    expect(buildLowCostGoogleThinkingConfig('gemini-2.5-pro')).toEqual({
+      thinkingBudget: 128,
+      includeThoughts: false,
+    });
+  });
+
+  it('Google 端點因不支援 thinkingConfig 回傳 HTTP 400 時自動省略 thinkingConfig 重試一次並成功', async () => {
+    const settings = createDefaultAppSettings();
+    settings.activeProvider = 'gemini';
+    settings.gemini.apiKey = 'test-key';
+    settings.gemini.model = 'gemini-helium';
+
+    const sentBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const proxyPayload = JSON.parse(String(init?.body ?? '{}')) as {
+          body: Record<string, unknown>;
+        };
+        sentBodies.push(proxyPayload.body);
+        if (sentBodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: { message: 'Invalid JSON payload: Unknown name "thinkingLevel" at generation_config.thinking_config' },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        currentScene: { time: '傍晚', location: '書房', situation: '整理筆記' },
+                        characters: [],
+                        activeArcs: [],
+                        resolvedMilestones: [],
+                        archiveUpserts: [],
+                        archiveDeletes: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    const updated = await runBackgroundMemoryUpdate({
+      settings,
+      character: sampleCharacter,
+      persona: samplePersona,
+      previousState: makeState('吧檯'),
+      incrementalMessages: [
+        {
+          id: 'm1',
+          chatId: 'c1',
+          role: 'user',
+          swipes: ['一起去書房看看吧。'],
+          activeSwipeIndex: 0,
+          createdAt: 1,
+          order: 10,
+        },
+      ],
+    });
+
+    expect(sentBodies).toHaveLength(2);
+    expect((sentBodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({
+      thinkingLevel: 'low',
+      includeThoughts: false,
+    });
+    expect((sentBodies[1].generationConfig as Record<string, unknown>).thinkingConfig).toBeUndefined();
+    expect(updated.currentScene.location).toBe('書房');
+  });
+
+  it('偵測 Google MAX_TOKENS、OpenAI length 與 Claude max_tokens 半截 JSON 並拋出含 [MAX_TOKENS] 明確診斷', async () => {
+    const truncatedJson =
+      '{"currentScene":{"time":"深夜","location":"酒館","situation":"未完"},"characters":[],"activeArcs":[],"resolvedMilestones":[],"archiveUpserts":[{"id":"a1","title":"被截斷的卡片","summary":"寫到一半就';
+    const msgs: Message[] = [
+      {
+        id: 'm1',
+        chatId: 'c1',
+        role: 'user',
+        swipes: ['繼續聊天。'],
+        activeSwipeIndex: 0,
+        createdAt: 1,
+        order: 20,
+      },
+    ];
+
+    // 1. Google finishReason === 'MAX_TOKENS'
+    const googleSettings = createDefaultAppSettings();
+    googleSettings.activeProvider = 'gemini';
+    googleSettings.gemini.apiKey = 'test-key';
+    googleSettings.gemini.model = 'gemini-helium';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: 'MAX_TOKENS',
+                content: { parts: [{ text: truncatedJson }] },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+    await expect(
+      runBackgroundMemoryUpdate({
+        settings: googleSettings,
+        character: sampleCharacter,
+        persona: samplePersona,
+        previousState: null,
+        incrementalMessages: msgs,
+      }),
+    ).rejects.toMatchObject({
+      name: 'MemoryUpdateError',
+      message: MEMORY_MAX_TOKENS_TRUNCATED_ERROR,
+    });
+
+    // 2. OpenAI finish_reason === 'length'
+    const openaiSettings = createDefaultAppSettings();
+    openaiSettings.activeProvider = 'openai';
+    openaiSettings.openai.apiKey = 'sk-test-openai';
+    openaiSettings.openai.model = 'gpt-6-luna';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'length', message: { content: truncatedJson } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+    await expect(
+      runBackgroundMemoryUpdate({
+        settings: openaiSettings,
+        character: sampleCharacter,
+        persona: samplePersona,
+        previousState: null,
+        incrementalMessages: msgs,
+      }),
+    ).rejects.toBeInstanceOf(MemoryUpdateError);
+    await expect(
+      runBackgroundMemoryUpdate({
+        settings: openaiSettings,
+        character: sampleCharacter,
+        persona: samplePersona,
+        previousState: null,
+        incrementalMessages: msgs,
+      }),
+    ).rejects.toThrow('[MAX_TOKENS]');
+
+    // 3. Claude stop_reason === 'max_tokens'
+    const claudeSettings = createDefaultAppSettings();
+    claudeSettings.activeProvider = 'claude';
+    claudeSettings.claude.apiKey = 'sk-ant-test';
+    claudeSettings.claude.model = 'claude-haiku-5-5';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            stop_reason: 'max_tokens',
+            content: [{ type: 'text', text: truncatedJson }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+    await expect(
+      runBackgroundMemoryUpdate({
+        settings: claudeSettings,
+        character: sampleCharacter,
+        persona: samplePersona,
+        previousState: null,
+        incrementalMessages: msgs,
+      }),
+    ).rejects.toThrow('[MAX_TOKENS]');
   });
 });

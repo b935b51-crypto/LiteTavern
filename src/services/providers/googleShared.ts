@@ -49,8 +49,30 @@ export function isGemini25Model(model: string): boolean {
   return /gemini-2\.5/i.test(model);
 }
 
+export function isLegacyNonThinkingGoogleModel(model: string): boolean {
+  return /gemini-(?:1(?:\.\d+)?|2\.0)(?:[-._ /]|$)/i.test(model.trim());
+}
+
+/**
+ * 判斷是否屬於使用等級制 thinkingLevel 的現代 Gemini 模型：
+ * 涵蓋 gemini-3* / gemini-4* / gemini-5*+ 以及現代元素代號模型
+ * （如 gemini-helium、gemini-hydrogen、gemini-lithium、gemini-carbon、gemini-neon、gemini-argon 等）。
+ */
+export function isGeminiThinkingLevelModel(model: string): boolean {
+  const clean = model.trim();
+  if (!clean || isGemini25Model(clean) || isLegacyNonThinkingGoogleModel(clean)) {
+    return false;
+  }
+  return (
+    /gemini-(?:[3-9]|\d{2,})(?:[-._ /]|$)/i.test(clean) ||
+    /gemini-(?:helium|hydrogen|lithium|beryllium|boron|carbon|nitrogen|oxygen|fluorine|neon|sodium|magnesium|aluminum|silicon|phosphorus|sulfur|chlorine|argon|krypton|xenon)(?:[-._ /]|$)/i.test(
+      clean,
+    )
+  );
+}
+
 export function isGemini3Or4Model(model: string): boolean {
-  return /gemini-[34]/i.test(model);
+  return /gemini-[34]/i.test(model) || isGeminiThinkingLevelModel(model);
 }
 
 export function isMinimalThinkingUnsupportedModel(model: string): boolean {

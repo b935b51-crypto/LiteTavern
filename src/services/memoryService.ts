@@ -411,7 +411,11 @@ function normalizeResolvedMilestone(raw: unknown, idx: number): ResolvedMileston
   };
 }
 
-function normalizeArchiveEntry(raw: unknown, idx: number): EpisodicArchiveEntry | null {
+function normalizeArchiveEntry(
+  raw: unknown,
+  idx: number,
+  defaultCreatedAtOrder = 0,
+): EpisodicArchiveEntry | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const title = asCleanString(obj.title);
@@ -427,7 +431,7 @@ function normalizeArchiveEntry(raw: unknown, idx: number): EpisodicArchiveEntry 
   const createdAtOrder =
     typeof obj.createdAtOrder === 'number' && Number.isFinite(obj.createdAtOrder)
       ? Math.max(0, Math.floor(obj.createdAtOrder))
-      : 0;
+      : Math.max(0, Math.floor(defaultCreatedAtOrder));
   return {
     id: asCleanString(obj.id) || makeShortId('arch', idx),
     title: title || summary.slice(0, 16),
@@ -437,6 +441,18 @@ function normalizeArchiveEntry(raw: unknown, idx: number): EpisodicArchiveEntry 
     pinned: obj.pinned === true ? true : undefined,
     locked: obj.locked === true ? true : undefined,
   };
+}
+
+export interface ParsedMemoryUpdate {
+  state: DynamicMemoryState;
+  archiveMode: 'incremental' | 'full';
+  archiveUpserts: EpisodicArchiveEntry[];
+  archiveDeletes: string[];
+}
+
+export interface ParseMemoryJsonOptions {
+  previousState?: DynamicMemoryState | null;
+  defaultCreatedAtOrder?: number;
 }
 
 export function extractBalancedJsonObject(text: string): string | null {
@@ -472,11 +488,17 @@ export function extractBalancedJsonObject(text: string): string | null {
 }
 
 /**
- * 寬容 JSON 提取器 + 嚴格結構正規化：
- * 自動剝離 `<think>...</think>`、Markdown ```json 圍欄與前後解釋文字；
- * 若無法解析為有效記憶 JSON，拋出錯誤（絕不靜默清空既有記憶）。
+ * 寬容 JSON 提取器 + 雙模式（增量 archiveUpserts/archiveDeletes 與舊版全量 archive）正規化：
+ * - 自動剝離 `<think>...</think>`、Markdown ```json 圍欄與前後解釋文字
+ * - 只要存在 `archiveUpserts` 或 `archiveDeletes` 陣列，優先採增量模式（即使同時回傳不完整的 `archive` 亦忽略之）
+ * - 否則向下相容舊版全量 `archive` 模式
  */
-export function extractAndParseMemoryJson(rawText: string): DynamicMemoryState {
+export function extractAndParseMemoryUpdate(
+  rawText: string,
+  options: Pick<ParseMemoryJsonOptions, 'defaultCreatedAtOrder'> = {},
+): ParsedMemoryUpdate {
+  const defaultOrder = Math.max(0, Math.floor(options.defaultCreatedAtOrder ?? 0));
+
   // 1. 剝離 <think>...</think> 思考區塊
   let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
@@ -512,7 +534,9 @@ export function extractAndParseMemoryJson(rawText: string): DynamicMemoryState {
     'characters' in obj ||
     'activeArcs' in obj ||
     'resolvedMilestones' in obj ||
-    'archive' in obj;
+    'archive' in obj ||
+    'archiveUpserts' in obj ||
+    'archiveDeletes' in obj;
 
   if (!hasAnyExpectedKey) {
     throw new Error('回傳的 JSON 缺少動態記憶必要欄位');
@@ -523,44 +547,180 @@ export function extractAndParseMemoryJson(rawText: string): DynamicMemoryState {
       ? (obj.currentScene as Record<string, unknown>)
       : {};
 
-  return {
-    currentScene: {
-      time: asCleanString(rawScene.time),
-      location: asCleanString(rawScene.location),
-      situation: asCleanString(rawScene.situation),
-    },
-    characters: Array.isArray(obj.characters)
-      ? obj.characters
-          .map(normalizeCharacterProfile)
-          .filter((item): item is CharacterDynamicProfile => item !== null)
-      : [],
-    activeArcs: Array.isArray(obj.activeArcs)
-      ? obj.activeArcs
-          .map((item, idx) => normalizeActiveArc(item, idx))
-          .filter((item): item is ActivePlotArc => item !== null)
-      : [],
-    resolvedMilestones: Array.isArray(obj.resolvedMilestones)
-      ? obj.resolvedMilestones
-          .map((item, idx) => normalizeResolvedMilestone(item, idx))
-          .filter((item): item is ResolvedMilestone => item !== null)
-      : [],
-    archive: Array.isArray(obj.archive)
+  const hasIncrementalArchive =
+    Array.isArray(obj.archiveUpserts) || Array.isArray(obj.archiveDeletes);
+
+  const archiveUpserts = Array.isArray(obj.archiveUpserts)
+    ? obj.archiveUpserts
+        .map((item, idx) => normalizeArchiveEntry(item, idx, defaultOrder))
+        .filter((item): item is EpisodicArchiveEntry => item !== null)
+    : [];
+
+  const archiveDeletes = Array.isArray(obj.archiveDeletes)
+    ? obj.archiveDeletes
+        .filter((id): id is string => typeof id === 'string')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    : [];
+
+  const fullArchive =
+    !hasIncrementalArchive && Array.isArray(obj.archive)
       ? obj.archive
-          .map((item, idx) => normalizeArchiveEntry(item, idx))
+          .map((item, idx) => normalizeArchiveEntry(item, idx, defaultOrder))
           .filter((item): item is EpisodicArchiveEntry => item !== null)
-      : [],
+      : [];
+
+  return {
+    state: {
+      currentScene: {
+        time: asCleanString(rawScene.time),
+        location: asCleanString(rawScene.location),
+        situation: asCleanString(rawScene.situation),
+      },
+      characters: Array.isArray(obj.characters)
+        ? obj.characters
+            .map(normalizeCharacterProfile)
+            .filter((item): item is CharacterDynamicProfile => item !== null)
+        : [],
+      activeArcs: Array.isArray(obj.activeArcs)
+        ? obj.activeArcs
+            .map((item, idx) => normalizeActiveArc(item, idx))
+            .filter((item): item is ActivePlotArc => item !== null)
+        : [],
+      resolvedMilestones: Array.isArray(obj.resolvedMilestones)
+        ? obj.resolvedMilestones
+            .map((item, idx) => normalizeResolvedMilestone(item, idx))
+            .filter((item): item is ResolvedMilestone => item !== null)
+        : [],
+      archive: hasIncrementalArchive ? archiveUpserts : fullArchive,
+    },
+    archiveMode: hasIncrementalArchive ? 'incremental' : 'full',
+    archiveUpserts,
+    archiveDeletes,
   };
+}
+
+/**
+ * 將第三層增量指令（archiveDeletes + archiveUpserts）套用至既有歸檔陣列：
+ * 1. 先依 archiveDeletes 移除指定卡片，但凡原卡片標記 locked: true 者絕對不可刪除
+ * 2. 再依 archiveUpserts 覆寫更新既有未鎖定卡片（保留 pinned / 原始建立順序）或新增新卡片
+ */
+export function applyIncrementalArchiveMerge(
+  prevArchive: EpisodicArchiveEntry[],
+  archiveUpserts: EpisodicArchiveEntry[],
+  archiveDeletes: string[],
+  defaultCreatedAtOrder = 0,
+): EpisodicArchiveEntry[] {
+  const safeDefaultOrder = Math.max(0, Math.floor(defaultCreatedAtOrder));
+  const deleteSet = new Set(archiveDeletes.map((id) => id.trim()).filter(Boolean));
+
+  const result: EpisodicArchiveEntry[] = [];
+  const indexById = new Map<string, number>();
+
+  for (const entry of prevArchive) {
+    if (deleteSet.has(entry.id) && !entry.locked) {
+      continue;
+    }
+    const cloned: EpisodicArchiveEntry = {
+      ...entry,
+      keywords: [...entry.keywords],
+      pinned: entry.pinned ? true : undefined,
+      locked: entry.locked ? true : undefined,
+    };
+    indexById.set(cloned.id, result.length);
+    result.push(cloned);
+  }
+
+  for (const upsert of archiveUpserts) {
+    const existingIdx = indexById.get(upsert.id);
+    if (existingIdx !== undefined) {
+      const existing = result[existingIdx];
+      if (existing.locked) {
+        continue;
+      }
+      result[existingIdx] = {
+        ...upsert,
+        keywords: [...upsert.keywords],
+        createdAtOrder:
+          existing.createdAtOrder > 0 &&
+          (upsert.createdAtOrder === 0 || upsert.createdAtOrder === safeDefaultOrder)
+            ? existing.createdAtOrder
+            : upsert.createdAtOrder || existing.createdAtOrder,
+        pinned: existing.pinned ? true : upsert.pinned,
+        locked: undefined,
+      };
+    } else {
+      const newEntry: EpisodicArchiveEntry = {
+        ...upsert,
+        keywords: [...upsert.keywords],
+        createdAtOrder:
+          upsert.createdAtOrder > 0 ? upsert.createdAtOrder : safeDefaultOrder,
+        pinned: upsert.pinned ? true : undefined,
+        locked: undefined,
+      };
+      indexById.set(newEntry.id, result.length);
+      result.push(newEntry);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 寬容 JSON 提取器 + 嚴格結構正規化：
+ * 向下相容舊呼叫端；若提供 previousState 且回傳為增量模式，會自動以 previousState.archive 為基底合併。
+ */
+export function extractAndParseMemoryJson(
+  rawText: string,
+  options: ParseMemoryJsonOptions = {},
+): DynamicMemoryState {
+  const parsed = extractAndParseMemoryUpdate(rawText, {
+    defaultCreatedAtOrder: options.defaultCreatedAtOrder,
+  });
+  if (options.previousState) {
+    return mergeWithLockedEntries(options.previousState, parsed, {
+      defaultCreatedAtOrder: options.defaultCreatedAtOrder,
+    });
+  }
+  if (parsed.archiveMode === 'incremental') {
+    return {
+      ...parsed.state,
+      archive: applyIncrementalArchiveMerge(
+        [],
+        parsed.archiveUpserts,
+        parsed.archiveDeletes,
+        options.defaultCreatedAtOrder ?? 0,
+      ),
+    };
+  }
+  return parsed.state;
+}
+
+function isParsedMemoryUpdate(
+  input: DynamicMemoryState | ParsedMemoryUpdate,
+): input is ParsedMemoryUpdate {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    'archiveMode' in input &&
+    'state' in input
+  );
 }
 
 /**
  * 硬性鎖定保護：無論背景 AI 回傳什麼，原快照中所有標記 `locked: true` 的
  * characters、activeArcs、resolvedMilestones、archive 條目皆強制保留原值不被覆寫或刪除，
  * 並保留既有 archive 條目的 `pinned` 狀態。
+ * 同時支援增量模式（ParsedMemoryUpdate 且 archiveMode === 'incremental'）與舊版全量模式。
  */
 export function mergeWithLockedEntries(
   prev: DynamicMemoryState,
-  next: DynamicMemoryState,
+  nextInput: DynamicMemoryState | ParsedMemoryUpdate,
+  options: Pick<ParseMemoryJsonOptions, 'defaultCreatedAtOrder'> = {},
 ): DynamicMemoryState {
+  const isParsed = isParsedMemoryUpdate(nextInput);
+  const next = isParsed ? nextInput.state : nextInput;
+
   // 1. Characters（依 name 比對）
   const lockedCharMap = new Map<string, CharacterDynamicProfile>();
   for (const c of prev.characters) {
@@ -625,36 +785,46 @@ export function mergeWithLockedEntries(
     }
   }
 
-  // 4. Archive（依 id 比對，強制保留 locked 原值並維持既有 pinned）
-  const prevArchiveById = new Map<string, EpisodicArchiveEntry>();
-  const lockedArchiveMap = new Map<string, EpisodicArchiveEntry>();
-  for (const e of prev.archive) {
-    prevArchiveById.set(e.id, e);
-    if (e.locked) {
-      lockedArchiveMap.set(e.id, { ...e, keywords: [...e.keywords], locked: true });
+  // 4. Archive：增量模式以 prev.archive 為基底套用 deletes/upserts；舊版全量模式走全量覆蓋+鎖定保護
+  let mergedArchive: EpisodicArchiveEntry[];
+  if (isParsed && nextInput.archiveMode === 'incremental') {
+    mergedArchive = applyIncrementalArchiveMerge(
+      prev.archive,
+      nextInput.archiveUpserts,
+      nextInput.archiveDeletes,
+      options.defaultCreatedAtOrder ?? 0,
+    );
+  } else {
+    const prevArchiveById = new Map<string, EpisodicArchiveEntry>();
+    const lockedArchiveMap = new Map<string, EpisodicArchiveEntry>();
+    for (const e of prev.archive) {
+      prevArchiveById.set(e.id, e);
+      if (e.locked) {
+        lockedArchiveMap.set(e.id, { ...e, keywords: [...e.keywords], locked: true });
+      }
     }
-  }
-  const mergedArchive: EpisodicArchiveEntry[] = [];
-  const seenArchiveIds = new Set<string>();
-  for (const e of next.archive) {
-    if (seenArchiveIds.has(e.id)) continue;
-    seenArchiveIds.add(e.id);
-    const lockedOriginal = lockedArchiveMap.get(e.id);
-    if (lockedOriginal) {
-      mergedArchive.push({ ...lockedOriginal, keywords: [...lockedOriginal.keywords] });
-    } else {
-      const prevEntry = prevArchiveById.get(e.id);
-      mergedArchive.push({
-        ...e,
-        keywords: [...e.keywords],
-        pinned: prevEntry?.pinned ? true : e.pinned,
-        locked: undefined,
-      });
+    mergedArchive = [];
+    const seenArchiveIds = new Set<string>();
+    for (const e of next.archive) {
+      if (seenArchiveIds.has(e.id)) continue;
+      seenArchiveIds.add(e.id);
+      const lockedOriginal = lockedArchiveMap.get(e.id);
+      if (lockedOriginal) {
+        mergedArchive.push({ ...lockedOriginal, keywords: [...lockedOriginal.keywords] });
+      } else {
+        const prevEntry = prevArchiveById.get(e.id);
+        mergedArchive.push({
+          ...e,
+          keywords: [...e.keywords],
+          pinned: prevEntry?.pinned ? true : e.pinned,
+          locked: undefined,
+        });
+      }
     }
-  }
-  for (const [id, lockedOriginal] of lockedArchiveMap.entries()) {
-    if (!seenArchiveIds.has(id)) {
-      mergedArchive.push({ ...lockedOriginal, keywords: [...lockedOriginal.keywords] });
+    for (const [id, lockedOriginal] of lockedArchiveMap.entries()) {
+      if (!seenArchiveIds.has(id)) {
+        mergedArchive.push({ ...lockedOriginal, keywords: [...lockedOriginal.keywords] });
+      }
     }
   }
 

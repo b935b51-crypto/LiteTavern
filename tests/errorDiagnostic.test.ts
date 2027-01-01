@@ -76,17 +76,22 @@ describe('精簡錯誤診斷報告（errorDiagnostic）', () => {
     expect(md).not.toContain('`avatar`');
   });
 
-  it('背景記憶（scope: memory）僅輸出增量訊息、JSON 前次快照與截斷至 2000 字元的原始回應節錄', () => {
-    const oversizedRaw = 'X'.repeat(MAX_RAW_RESPONSE_EXCERPT + 350);
+  it('背景記憶（scope: memory）僅輸出增量訊息、JSON 前次快照與超過 2400 字元時保留頭尾各 1200 字元的原始回應節錄', () => {
+    const headPart = `HEAD_START_${'A'.repeat(1189)}`; // 1200 字元
+    const middlePart = 'M'.repeat(600); // 600 字元（將被中略）
+    const tailPart = `${'Z'.repeat(1191)}_TAIL_END`; // 1200 字元
+    const oversizedRaw = `${headPart}${middlePart}${tailPart}`;
+    expect(oversizedRaw.length).toBe(MAX_RAW_RESPONSE_EXCERPT + 600);
+
     const report: ErrorDiagnosticReport = {
       scope: 'memory',
       timestamp: new Date(2026, 10, 30, 9, 5, 0).getTime(),
       provider: 'gemini',
-      model: 'gemini-3.8-flash',
-      errorMessage: '背景記憶回傳內容無法解析為合法 JSON',
+      model: 'gemini-helium',
+      errorMessage: '記憶模型輸出達到 Token 上限被截斷 [MAX_TOKENS]',
       params: {
         temperature: 0.2,
-        maxTokens: 8192,
+        maxTokens: 32768,
         thinkingConfig: { thinkingLevel: 'low', includeThoughts: false },
       },
       systemPrompt: '你是專業的角色扮演動態狀態管理員。',
@@ -114,8 +119,20 @@ describe('精簡錯誤診斷報告（errorDiagnostic）', () => {
     expect(md).toContain('### #5 [user]');
     expect(md).toContain('### #6 [assistant]');
     expect(md).toContain('## 原始回應節錄');
-    expect(md).toContain('…（已截斷，共 2350 字元）');
-    expect(md).not.toContain('X'.repeat(MAX_RAW_RESPONSE_EXCERPT + 50));
+    expect(md).toContain('HEAD_START_');
+    expect(md).toContain('_TAIL_END');
+    expect(md).toContain('\n...（中略，共 600 字元）...\n');
+    expect(md).not.toContain('M'.repeat(50));
+
+    // 二次經過 formatErrorDiagnosticMarkdown 應保持冪等，不可把中略標記切斷
+    const sanitizedOnce = {
+      ...report,
+      rawResponseExcerpt: `${headPart}\n...（中略，共 600 字元）...\n${tailPart}`,
+    };
+    const mdTwice = formatErrorDiagnosticMarkdown(sanitizedOnce);
+    expect(mdTwice).toContain('\n...（中略，共 600 字元）...\n');
+    expect(mdTwice).toContain('HEAD_START_');
+    expect(mdTwice).toContain('_TAIL_END');
 
     expect(makeDiagnosticFilename('chat', new Date(2026, 10, 30, 8, 5))).toBe(
       'LiteTavern-diag-chat-20261130-0805.md',

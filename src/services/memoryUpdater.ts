@@ -23,7 +23,7 @@ import {
 import {
   cloneMemoryState,
   createEmptyMemoryState,
-  extractAndParseMemoryJson,
+  extractAndParseMemoryUpdate,
   mergeWithLockedEntries,
   resolveEffectivePrompt,
 } from './memoryService';
@@ -33,15 +33,16 @@ import {
   buildVertexEndpoint,
   formatGoogleBlockDiagnostic,
   type GoogleResponsePayload,
-  isGemini3Or4Model,
+  isGeminiThinkingLevelModel,
+  isLegacyNonThinkingGoogleModel,
 } from './providers/googleShared';
-import { requestClaudeText } from './providers/claudeProvider';
+import { requestClaudeTextWithMeta } from './providers/claudeProvider';
 import {
   normalizeOpenAICompatibleBaseUrl,
-  requestOpenAICompatibleText,
+  requestOpenAICompatibleTextWithMeta,
 } from './providers/openaiCompatibleShared';
 import { isOpenAIReasoningModel } from './providers/openaiProvider';
-import { isAndroidNative, transportFetch } from './transport';
+import { isAndroidNative, TransportError, transportFetch } from './transport';
 
 export interface GroupMemoryContext {
   config: GroupChatConfig;
@@ -58,12 +59,15 @@ export interface RunMemoryUpdateInput {
   signal?: AbortSignal;
 }
 
+export const MEMORY_MAX_TOKENS_TRUNCATED_ERROR =
+  '記憶模型輸出達到 Token 上限被截斷 [MAX_TOKENS]，導致 JSON 不完整。建議於「記憶提示詞管理」恢復最新版預設提示詞以啟用增量更新（archiveUpserts），或切換思考開銷較低的記憶模型。';
+
 export const DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT = `你是專業的「角色扮演動態狀態與長期記憶管理員」。
 你的唯一任務是閱讀「既有動態記憶 JSON」與「最新一段對話增量」，輸出更新後的合法 JSON（嚴格符合下方結構，所有內容使用台灣繁體中文）。
 
 【絕對輸出規範】
 1. 僅輸出單一合法 JSON 物件，禁止任何前言、後記或解釋文字。
-2. 結構必須嚴格包含以下 5 個頂層鍵：
+2. 結構必須嚴格包含以下 6 個頂層鍵：
 {
   "currentScene": { "time": "", "location": "", "situation": "" },
   "characters": [
@@ -81,9 +85,10 @@ export const DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT = `你是專業的「角色扮
   "resolvedMilestones": [
     { "id": "短ID", "summary": "極簡最終結果（禁止感性過程與台詞）", "impact": "對關係/性格/世界現況的持久影響（1句話）" }
   ],
-  "archive": [
-    { "id": "短ID", "title": "關鍵事實或歸檔標題", "keywords": ["口語詞1", "同義詞2", "簡稱3", "關聯詞4", "關聯詞5"], "summary": "精準事實摘要（含具體說詞、資訊差、約定條件）", "createdAtOrder": 0 }
-  ]
+  "archiveUpserts": [
+    { "id": "短ID", "title": "關鍵事實或歸檔標題", "keywords": ["口語詞1", "同義詞2", "簡稱3", "關聯詞4", "關聯詞5"], "summary": "精簡硬性事實摘要（聚焦對外說詞、資訊差與約定條件）" }
+  ],
+  "archiveDeletes": []
 }
 
 【不可記錄 vs 必須精準記錄（防鬼打牆且防吃書）】
@@ -94,17 +99,20 @@ export const DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT = `你是專業的「角色扮
    - 人物資訊差與秘密（Knowledge Gap）：明確寫出誰知情、誰不知情（例如：「家人不知兩人已正式交往」）。
    - 具體時間地點約定、重要條件與禁忌喜好。
 
-【覆蓋、狀態遷移與關鍵事實卡規則】
+【覆蓋、狀態遷移與第三層增量歸檔規則】
 1. 覆蓋式更新：currentScene 與 characters 的情緒/情境必須即時覆寫為最新現況，絕不可殘留已結束場景或早已消退的舊情緒。
 2. 進行中事件與里程碑：
    - activeArcs 建議上限 6 條；每條須以極簡一句話保留核心理由或條件，不丟失前提。一旦事件已經解決、達成約定或被放下，必須立即從 activeArcs 移除！
    - 僅將真正影響後續劇情或角色成長的重大轉折濃縮為 1 條 resolvedMilestones（僅寫極簡結果與持久影響）。
-   - 若 resolvedMilestones 超過 10 條，將較早期且不再直接影響當下的舊條目降級移入 archive。
-3. 第三層「關鍵事實與歸檔庫（archive）」主動寫入規範：
-   - 不必等 resolvedMilestones 滿 10 條！每當對話出現或更新上述硬性事實、對外藉口、人物資訊差、秘密或重要約定條件時，必須立即在 archive 建立新事實卡，或依原 id 覆寫更新既有卡片。
-   - 每張 archive 卡片須自動附上 5～8 個口語與同義 keywords（涵蓋正式稱呼、簡稱、口語講法與關聯場景詞，例如：["家人", "姊姊", "報備", "借住", "留宿", "週末", "回家"]）。
-   - 若某項既定事實、藉口或約定在後續劇情中改變，必須直接依原 id 覆寫更新原 archive 卡片，嚴禁產生兩張互相矛盾的新舊卡片。
-4. 穩定不捏造：若最新對話僅為日常寒暄且無重大變化，保持既有條目穩定（僅更新必要的即時情境或情緒），切勿無中生有。
+   - 若 resolvedMilestones 超過 10 條，將較早期且不再直接影響當下的舊條目降級轉寫為事實卡放入 archiveUpserts。
+3. 第三層「關鍵事實與歸檔庫」增量更新規範（archiveUpserts / archiveDeletes）：
+   - 嚴禁重抄未變動的既有 archive 卡片！系統會自動保留所有既有歸檔卡片。
+   - archiveUpserts：只放入本次對話中「新建立」或「需要修改更新」的 0～2 張事實卡（修改舊卡時必須沿用原本的 id）；若無新增或變動則輸出空陣列 []。
+   - archiveDeletes：僅在某張舊卡徹底作廢且無須保留時列出其 id，平常留空 []。
+   - 不必等 resolvedMilestones 滿 10 條！每當對話出現或更新上述硬性事實、對外藉口、人物資訊差、秘密或重要約定條件時，立即透過 archiveUpserts 建立新卡或依原 id 覆寫更新既有卡片。
+   - 每張卡片的 summary 須維持精簡（聚焦硬性事實、對外說詞、資訊差與約定條件，避免冗長流水帳），並自動附上 5～8 個口語與同義 keywords（涵蓋正式稱呼、簡稱、口語講法與關聯場景詞，例如：["家人", "姊姊", "報備", "借住", "留宿", "週末", "回家"]）。
+   - 若某項既定事實、藉口或約定在後續劇情中改變，必須沿用原 id 放入 archiveUpserts 覆寫更新，嚴禁產生兩張互相矛盾的新舊卡片。
+4. 穩定不捏造：若最新對話僅為日常寒暄且無重大變化，保持既有條目穩定（僅更新必要的即時情境或情緒，archiveUpserts 與 archiveDeletes 皆回傳 []），切勿無中生有。
 5. 保留既有條目 id 與 locked 欄位（若有標記 locked: true 的條目，絕對保持原樣不得修改或刪除）。`;
 
 function getProviderConfiguredModel(settings: AppSettings, provider: ProviderType): string {
@@ -221,31 +229,37 @@ function buildUpdaterUserPayload({
     '【最新對話增量】',
     transcript || '（無新增對話）',
     '',
-    '請根據以上增量輸出更新後的完整 DynamicMemoryState JSON：',
+    '請根據以上增量，嚴格依系統提示詞指定的 JSON 格式輸出更新結果：',
   ].join('\n');
 }
 
-export const MEMORY_UPDATER_MAX_OUTPUT_TOKENS = 8192;
+export const MEMORY_UPDATER_MAX_OUTPUT_TOKENS = 32768;
+export const MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS = 16384;
+export const MEMORY_UPDATER_LOCAL_MAX_OUTPUT_TOKENS = 8192;
 
 /**
  * 背景記憶更新器最低思考開銷策略：
- * - Gemini 3* / 4*（含 3.8-flash、3.1-pro、4-*）：使用全系列合法最低等級 thinkingLevel: 'low'（不可送 minimal）
- * - Gemini 2.5 Pro：使用 thinkingBudget: 128（2.5-pro 不支援 0）
  * - Gemini 2.5 Flash：維持 thinkingBudget: 0
- * - 其他模型：完全省略 thinkingConfig（使用模型預設）
+ * - Gemini 2.5 Pro：維持 thinkingBudget: 128（2.5-pro 不支援 0）
+ * - Gemini 2.0 / 1.*（舊版非思考模型）：完全省略 thinkingConfig
+ * - Gemini 3* / 4* / 5*+ 與元素代號模型（如 gemini-helium / hydrogen / lithium / carbon / neon / argon）：
+ *   一律使用安全低思考 thinkingLevel: 'low', includeThoughts: false，避免退回高耗能 default 吃光輸出額度
  */
 export function buildLowCostGoogleThinkingConfig(
   model: string,
 ): Record<string, unknown> | undefined {
   const clean = model.trim();
-  if (isGemini3Or4Model(clean)) {
-    return { thinkingLevel: 'low', includeThoughts: false };
+  if (/gemini-2\.5-flash/i.test(clean)) {
+    return { thinkingBudget: 0, includeThoughts: false };
   }
   if (/gemini-2\.5-pro/i.test(clean)) {
     return { thinkingBudget: 128, includeThoughts: false };
   }
-  if (/gemini-2\.5-flash/i.test(clean)) {
-    return { thinkingBudget: 0, includeThoughts: false };
+  if (isLegacyNonThinkingGoogleModel(clean)) {
+    return undefined;
+  }
+  if (isGeminiThinkingLevelModel(clean)) {
+    return { thinkingLevel: 'low', includeThoughts: false };
   }
   return undefined;
 }
@@ -254,6 +268,7 @@ export function buildMemoryGoogleRequestBody(
   model: string,
   userPayload: string,
   customSystemPrompt?: string,
+  options?: { omitThinkingConfig?: boolean },
 ): Record<string, unknown> {
   const systemPrompt = resolveEffectivePrompt(
     customSystemPrompt,
@@ -263,9 +278,11 @@ export function buildMemoryGoogleRequestBody(
     temperature: 0.2,
     maxOutputTokens: MEMORY_UPDATER_MAX_OUTPUT_TOKENS,
   };
-  const thinkingConfig = buildLowCostGoogleThinkingConfig(model);
-  if (thinkingConfig) {
-    generationConfig.thinkingConfig = thinkingConfig;
+  if (!options?.omitThinkingConfig) {
+    const thinkingConfig = buildLowCostGoogleThinkingConfig(model);
+    if (thinkingConfig) {
+      generationConfig.thinkingConfig = thinkingConfig;
+    }
   }
 
   return {
@@ -298,9 +315,29 @@ export function buildMemoryLocalRequestBody(
       { role: 'user', content: userPayload },
     ],
     temperature: 0.2,
-    max_tokens: 4096,
+    max_tokens: MEMORY_UPDATER_LOCAL_MAX_OUTPUT_TOKENS,
     stream: false,
   };
+}
+
+function isThinkingConfigUnsupported400Error(err: unknown): boolean {
+  const is400 =
+    (err instanceof TransportError && err.status === 400) ||
+    (err instanceof Error && /\b400\b/.test(err.message));
+  if (!is400) return false;
+  const combined =
+    err instanceof TransportError
+      ? `${err.message}\n${err.rawBody}`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  return /thinking(?:Config|Level|Budget)?/i.test(combined);
+}
+
+interface UpdaterRawResult {
+  text: string;
+  truncated: boolean;
+  finishReason?: string;
 }
 
 async function requestUpdaterText({
@@ -315,7 +352,7 @@ async function requestUpdaterText({
   model: string;
   userPayload: string;
   signal?: AbortSignal;
-}): Promise<string> {
+}): Promise<UpdaterRawResult> {
   if (!model) {
     throw new Error('記憶更新模型 ID 未設定');
   }
@@ -335,23 +372,53 @@ async function requestUpdaterText({
             stream: false,
           });
 
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    };
+
     const body = buildMemoryGoogleRequestBody(
       model,
       userPayload,
       settings.memory.updaterSystemPrompt,
     );
+    const hasThinkingConfig = Boolean(
+      (body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
+    );
 
-    const res = await transportFetch({
-      url,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body,
-      signal,
-      stream: false,
-    });
+    let res: Response;
+    try {
+      res = await transportFetch({
+        url,
+        method: 'POST',
+        headers,
+        body,
+        signal,
+        stream: false,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      if (hasThinkingConfig && isThinkingConfigUnsupported400Error(err)) {
+        const retryBody = buildMemoryGoogleRequestBody(
+          model,
+          userPayload,
+          settings.memory.updaterSystemPrompt,
+          { omitThinkingConfig: true },
+        );
+        res = await transportFetch({
+          url,
+          method: 'POST',
+          headers,
+          body: retryBody,
+          signal,
+          stream: false,
+        });
+      } else {
+        throw err;
+      }
+    }
 
     const data = (await res.json()) as GoogleResponsePayload;
     if (data.error?.message) {
@@ -361,15 +428,21 @@ async function requestUpdaterText({
     if (blockDiag) {
       throw new Error(blockDiag);
     }
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const candidate = data.candidates?.[0];
+    const finishReason = candidate?.finishReason?.trim() || undefined;
+    const truncated = finishReason === 'MAX_TOKENS';
+    const parts = candidate?.content?.parts ?? [];
     const text = parts
       .filter((p) => !p.thought && typeof p.text === 'string')
       .map((p) => p.text)
       .join('');
     if (!text.trim()) {
+      if (truncated) {
+        return { text: '', truncated: true, finishReason };
+      }
       throw new Error('記憶更新模型回傳空白內容');
     }
-    return text;
+    return { text, truncated, finishReason };
   }
 
   if (provider === 'openai') {
@@ -389,7 +462,7 @@ async function requestUpdaterText({
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPayload },
       ],
-      max_completion_tokens: 4096,
+      max_completion_tokens: MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS,
       stream: false,
     };
     if (!isReasoning) {
@@ -397,7 +470,7 @@ async function requestUpdaterText({
     } else if (/^(o3|o4|gpt-5|gpt-6)/i.test(model.trim())) {
       body.reasoning_effort = 'low';
     }
-    return requestOpenAICompatibleText({
+    return requestOpenAICompatibleTextWithMeta({
       baseUrl,
       apiKey,
       body,
@@ -416,7 +489,7 @@ async function requestUpdaterText({
       settings.memory.updaterSystemPrompt,
       DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT,
     );
-    return requestOpenAICompatibleText({
+    return requestOpenAICompatibleTextWithMeta({
       baseUrl,
       apiKey,
       body: {
@@ -426,7 +499,7 @@ async function requestUpdaterText({
           { role: 'user', content: userPayload },
         ],
         temperature: 0.2,
-        max_tokens: 4096,
+        max_tokens: MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS,
         stream: false,
       },
       signal,
@@ -439,17 +512,22 @@ async function requestUpdaterText({
       settings.memory.updaterSystemPrompt,
       DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT,
     );
-    return requestClaudeText({
+    const claudeRes = await requestClaudeTextWithMeta({
       apiKey: settings.claude.apiKey,
       baseUrl: settings.claude.baseUrl,
       model,
       systemPrompt,
       userPayload,
-      maxTokens: 4096,
+      maxTokens: MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS,
       temperature: 0.2,
       signal,
       emptyErrorMessage: 'Claude 記憶更新模型回傳空白內容',
     });
+    return {
+      text: claudeRes.text,
+      truncated: claudeRes.truncated,
+      finishReason: claudeRes.stopReason,
+    };
   }
 
   // Local OpenAI-Compatible（單一 system + 低溫度 + 不送 reasoning_effort）
@@ -457,7 +535,7 @@ async function requestUpdaterText({
   if (!baseUrl) {
     throw new Error('請先填寫本地 LLM Base URL');
   }
-  return requestOpenAICompatibleText({
+  return requestOpenAICompatibleTextWithMeta({
     baseUrl,
     apiKey: settings.local.apiKey,
     body: buildMemoryLocalRequestBody(model, userPayload, settings.memory.updaterSystemPrompt),
@@ -478,7 +556,8 @@ export class MemoryUpdateError extends Error {
 
 /**
  * 執行一次背景差分記憶提取，並強制套用硬性鎖定保護（mergeWithLockedEntries）。
- * 若過程失敗或遭安全過濾攔截，自動拋出附帶精簡脫敏診斷資訊的 MemoryUpdateError。
+ * 同時支援新版 archiveUpserts/archiveDeletes 增量合併與舊版全量 archive 向下相容。
+ * 若過程失敗、因 Token 上限截斷或遭安全過濾攔截，自動拋出附帶精簡脫敏診斷資訊的 MemoryUpdateError。
  */
 export async function runBackgroundMemoryUpdate(
   input: RunMemoryUpdateInput,
@@ -495,35 +574,50 @@ export async function runBackgroundMemoryUpdate(
     input.settings.memory.updaterSystemPrompt,
     DEFAULT_MEMORY_UPDATER_SYSTEM_PROMPT,
   );
-  const sentMessages: DiagnosticMessageItem[] = [...input.incrementalMessages]
-    .sort((a, b) => a.order - b.order)
-    .map((m) => ({
-      order: m.order,
-      role: m.role,
-      content: input.groupContext
-        ? formatGroupMessageForHistory(
-            m,
-            getActiveMessageText(m),
-            input.groupContext.characters,
-            userName,
-            charName,
-          )
-        : replaceMacros(getActiveMessageText(m), charName, userName).trim(),
-    }));
+  const sortedIncremental = [...input.incrementalMessages].sort((a, b) => a.order - b.order);
+  const anchorOrder =
+    sortedIncremental.length > 0 ? sortedIncremental[sortedIncremental.length - 1].order : 0;
+  const sentMessages: DiagnosticMessageItem[] = sortedIncremental.map((m) => ({
+    order: m.order,
+    role: m.role,
+    content: input.groupContext
+      ? formatGroupMessageForHistory(
+          m,
+          getActiveMessageText(m),
+          input.groupContext.characters,
+          userName,
+          charName,
+        )
+      : replaceMacros(getActiveMessageText(m), charName, userName).trim(),
+  }));
   const userPayload = buildUpdaterUserPayload(input);
 
   let rawText: string | undefined;
   try {
-    rawText = await requestUpdaterText({
+    const result = await requestUpdaterText({
       settings: input.settings,
       provider,
       model,
       userPayload,
       signal: input.signal,
     });
+    rawText = result.text;
 
-    const parsed = extractAndParseMemoryJson(rawText);
-    return mergeWithLockedEntries(baseState, parsed);
+    if (!rawText.trim() && result.truncated) {
+      throw new Error(MEMORY_MAX_TOKENS_TRUNCATED_ERROR);
+    }
+
+    let parsed;
+    try {
+      parsed = extractAndParseMemoryUpdate(rawText, { defaultCreatedAtOrder: anchorOrder });
+    } catch (parseErr) {
+      if (result.truncated) {
+        throw new Error(MEMORY_MAX_TOKENS_TRUNCATED_ERROR);
+      }
+      throw parseErr;
+    }
+
+    return mergeWithLockedEntries(baseState, parsed, { defaultCreatedAtOrder: anchorOrder });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
@@ -543,9 +637,14 @@ export async function runBackgroundMemoryUpdate(
       input.settings.local.baseUrl,
     ];
     const isGoogle = provider === 'gemini' || provider === 'vertex';
+    const configuredMaxTokens = isGoogle
+      ? MEMORY_UPDATER_MAX_OUTPUT_TOKENS
+      : provider === 'local'
+        ? MEMORY_UPDATER_LOCAL_MAX_OUTPUT_TOKENS
+        : MEMORY_UPDATER_CLOUD_MAX_OUTPUT_TOKENS;
     const params: Record<string, unknown> = {
       temperature: 0.2,
-      maxTokens: isGoogle ? MEMORY_UPDATER_MAX_OUTPUT_TOKENS : 4096,
+      maxTokens: configuredMaxTokens,
       ...(isGoogle
         ? { thinkingConfig: buildLowCostGoogleThinkingConfig(model) ?? 'default' }
         : {}),

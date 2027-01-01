@@ -25,7 +25,9 @@ export interface ErrorDiagnosticReport {
   rawResponseExcerpt?: string;
 }
 
-export const MAX_RAW_RESPONSE_EXCERPT = 2000;
+export const MAX_RAW_RESPONSE_EXCERPT = 2400;
+const RAW_EXCERPT_EDGE_CHARS = 1200;
+const MIDDLE_OMIT_MARKER_PATTERN = /\n\.\.\.（中略，共 \d+ 字元）\.\.\.\n/;
 
 const PROVIDER_LABELS: Record<ProviderType, string> = {
   gemini: 'Gemini API',
@@ -101,7 +103,13 @@ function sanitizeParamsDeep(
 
 function truncateExcerpt(text: string, maxLen = MAX_RAW_RESPONSE_EXCERPT): string {
   if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen)}\n…（已截斷，共 ${text.length} 字元）`;
+  if (MIDDLE_OMIT_MARKER_PATTERN.test(text) && text.length <= maxLen + 64) {
+    return text;
+  }
+  const headLen = Math.min(RAW_EXCERPT_EDGE_CHARS, Math.floor(maxLen / 2));
+  const tailLen = Math.min(RAW_EXCERPT_EDGE_CHARS, maxLen - headLen);
+  const omitted = Math.max(0, text.length - headLen - tailLen);
+  return `${text.slice(0, headLen)}\n...（中略，共 ${omitted} 字元）...\n${text.slice(text.length - tailLen)}`;
 }
 
 export function sanitizeErrorDiagnosticReport(

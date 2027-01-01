@@ -211,7 +211,13 @@ export function extractClaudeStreamEvent(rawData: string): {
   return { text: '', thought: '' };
 }
 
-export async function requestClaudeText({
+export interface ClaudeNonStreamTextResult {
+  text: string;
+  stopReason?: string;
+  truncated: boolean;
+}
+
+export async function requestClaudeTextWithMeta({
   apiKey,
   baseUrl,
   model,
@@ -231,7 +237,7 @@ export async function requestClaudeText({
   temperature?: number;
   signal?: AbortSignal;
   emptyErrorMessage?: string;
-}): Promise<string> {
+}): Promise<ClaudeNonStreamTextResult> {
   if (!apiKey.trim()) {
     throw new Error('請先於設定中填寫 Claude (Anthropic) API Key');
   }
@@ -264,17 +270,40 @@ export async function requestClaudeText({
   if (data.error?.message) {
     throw new Error(data.error.message);
   }
-  if (data.stop_reason === 'refusal') {
+  const stopReason = data.stop_reason?.trim() || undefined;
+  if (stopReason === 'refusal') {
     throw new Error(CLAUDE_REFUSAL_DIAGNOSTIC);
   }
+  const truncated = stopReason === 'max_tokens';
   const text = (data.content ?? [])
     .filter((block) => block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('');
   if (!text.trim()) {
+    if (truncated) {
+      return { text: '', stopReason, truncated: true };
+    }
     throw new Error(emptyErrorMessage);
   }
-  return text;
+  return { text, stopReason, truncated };
+}
+
+export async function requestClaudeText(params: {
+  apiKey: string;
+  baseUrl?: string;
+  model: string;
+  systemPrompt: string;
+  userPayload: string;
+  maxTokens: number;
+  temperature?: number;
+  signal?: AbortSignal;
+  emptyErrorMessage?: string;
+}): Promise<string> {
+  const res = await requestClaudeTextWithMeta(params);
+  if (!res.text.trim()) {
+    throw new Error(params.emptyErrorMessage ?? 'Claude 模型回傳空白內容');
+  }
+  return res.text;
 }
 
 export async function fetchClaudeModels(
